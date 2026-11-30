@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -57,7 +57,8 @@ public class SparkResourceAdaptor
   private static final long pollingPeriod = Long.getLong(
       "ai.rapids.cudf.spark.rmmWatchdogPollingPeriod", 100);
 
-  private long handle = 0;
+  private volatile long handle = 0;
+  private final Object closeLock = new Object();
 
   /**
    * Create a new tracking resource adaptor.
@@ -82,21 +83,22 @@ public class SparkResourceAdaptor
   }
 
   @Override
-  public synchronized long getHandle() {
+  public long getHandle() {
     return handle;
   }
 
   @Override
-  public synchronized void close() {
-    if (handle != 0) {
-      releaseAdaptor(handle);
-      handle = 0;
+  public void close() {
+    synchronized (closeLock) {
+      if (handle != 0) {
+        releaseAdaptor(handle);
+        handle = 0;
+      }
     }
     super.close();
   }
 
-
-  public synchronized boolean isOpen() {
+  public boolean isOpen() {
     return handle != 0;
   }
 
@@ -122,12 +124,15 @@ public class SparkResourceAdaptor
     endRetryBlock(getHandle(), threadId);
   }
 
-  public synchronized void checkAndBreakDeadlocks() {
+  public void checkAndBreakDeadlocks() {
     // This is called from the watchdog thread, which does not have the same
-    // protections that we normally have from RmmSpark. So we synchronize this
-    // method and verify that the handle is still good before we call into native code.
-    if (isOpen()) {
-      checkAndBreakDeadlocks(getHandle(), ThreadStateRegistry.blockedThreadIds());
+    // protections that we normally have from RmmSpark. Synchronize on closeLock
+    // against close() without blocking concurrent lock-free getHandle()/isOpen() reads.
+    synchronized (closeLock) {
+      long h = handle;
+      if (h != 0) {
+        checkAndBreakDeadlocks(h, ThreadStateRegistry.blockedThreadIds());
+      }
     }
   }
 
@@ -142,9 +147,11 @@ public class SparkResourceAdaptor
    */
   public void poolThreadWorkingOnTasks(boolean isForShuffle, long threadId, long[] taskIds) {
     if (taskIds.length > 0) {
-      log.debug("poolThreadWorkingOnTasks: threadId: {}, task id: {}",
-          threadId, Arrays.toString(taskIds)
-      );
+      if (log.isDebugEnabled()) {
+        log.debug("poolThreadWorkingOnTasks: threadId: {}, task id: {}",
+            threadId, Arrays.toString(taskIds)
+        );
+      }
       poolThreadWorkingOnTasks(getHandle(), isForShuffle, threadId, taskIds);
     }
   }
