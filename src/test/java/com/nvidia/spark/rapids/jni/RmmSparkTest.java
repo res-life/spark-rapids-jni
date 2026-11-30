@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,7 +40,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 public class RmmSparkTest {
@@ -1327,6 +1329,33 @@ public class RmmSparkTest {
       }
     });
     assertEquals(0, rmmEventHandler.getAllocationCount());
+  }
+
+  @Test
+  public void testCachedThreadIdAndCpuFastPathGate() {
+    long tid1 = RmmSpark.getCurrentThreadId();
+    long tid2 = RmmSpark.getCurrentThreadId();
+    assertEquals(tid1, tid2);
+    assertEquals(SparkResourceAdaptor.getCurrentThreadId(), tid1);
+
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+    RmmSpark.cpuSlowPathCount.incrementAndGet();
+    try {
+      RmmSpark.cpuReleaseFence();
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+    } finally {
+      RmmSpark.cpuSlowPathCount.decrementAndGet();
+    }
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+    RmmSpark.setEventHandler(new BaseRmmEventHandler());
+    try {
+      RmmSpark.forceRetryOOM(tid1, 1, RmmSpark.OomInjectionType.CPU.ordinal(), 0);
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+    } finally {
+      RmmSpark.clearEventHandler();
+    }
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
   }
 
   private static class BaseRmmEventHandler implements RmmEventHandler {

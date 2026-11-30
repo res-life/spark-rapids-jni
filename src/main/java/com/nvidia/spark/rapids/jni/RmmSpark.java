@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 
 package com.nvidia.spark.rapids.jni;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import ai.rapids.cudf.Rmm;
 import ai.rapids.cudf.RmmDeviceMemoryResource;
@@ -49,6 +51,32 @@ public class RmmSpark {
   }
 
   private static volatile SparkResourceAdaptor sra = null;
+
+  // Dekker gate for HostAlloc to skip CPU pre/post/dealloc JNI when no thread is in
+  // CPU OOM/spill slow path and no OOM injection is active.
+  public static final AtomicInteger cpuSlowPathCount = new AtomicInteger(0);
+  private static volatile boolean oomInjectionActive = false;
+  private static volatile long dekkerReleaseFence = 0L;
+
+  // Platform threads keep a constant native thread ID for their lifetime.
+  private static final ThreadLocal<Long> CACHED_THREAD_ID =
+      ThreadLocal.withInitial(SparkResourceAdaptor::getCurrentThreadId);
+
+  /**
+   * Returns true when HostAlloc can safely take its non-OOM fast path without calling
+   * preCpuAlloc / postCpuAllocSuccess / cpuDeallocate JNI.
+   */
+  public static boolean canSkipCpuRmmFastPath() {
+    return cpuSlowPathCount.get() == 0 && !oomInjectionActive;
+  }
+
+  /**
+   * StoreLoad barrier ensuring host memory release is globally visible before checking
+   * cpuSlowPathCount.
+   */
+  public static void cpuReleaseFence() {
+    dekkerReleaseFence = 1L;
+  }
 
   /**
    * Set the event handler in a way that Spark wants it. For now this is the same as RMM, but in
@@ -149,6 +177,7 @@ public class RmmSpark {
         } finally {
           if (success) {
             RmmSpark.sra = null;
+            oomInjectionActive = false;
             sra.releaseWrapped();
             event.releaseWrapped();
           }
@@ -164,7 +193,7 @@ public class RmmSpark {
    * Get the id of the current thread as used by RmmSpark.
    */
   public static long getCurrentThreadId() {
-    return SparkResourceAdaptor.getCurrentThreadId();
+    return CACHED_THREAD_ID.get();
   }
 
   /**
@@ -511,13 +540,7 @@ public class RmmSpark {
    * in error.
    */
   public static void blockThreadUntilReady() {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     // Technically there is a race here, but because this can block we cannot hold the Rmm
     // lock while doing this, or we can deadlock. So we are going to rely on Rmm shutting down
     // or being reconfigured to be rare.
@@ -547,6 +570,7 @@ public class RmmSpark {
     Rmm.readLock.lock();
     try {
       if (sra != null && sra.isOpen()) {
+        oomInjectionActive = true;
         sra.forceRetryOOM(threadId, numOOMs, oomMode, skipCount);
       } else {
         throw new IllegalStateException("RMM has not been configured for OOM injection");
@@ -581,6 +605,7 @@ public class RmmSpark {
     Rmm.readLock.lock();
     try {
       if (sra != null && sra.isOpen()) {
+        oomInjectionActive = true;
         sra.forceSplitAndRetryOOM(threadId, numOOMs, oomMode, skipCount);
       } else {
         throw new IllegalStateException("RMM has not been configured for OOM injection");
@@ -613,6 +638,7 @@ public class RmmSpark {
     Rmm.readLock.lock();
     try {
       if (sra != null && sra.isOpen()) {
+        oomInjectionActive = true;
         sra.forceCudfException(threadId, numTimes);
       } else {
         throw new IllegalStateException("RMM has not been configured for OOM injection");
@@ -788,13 +814,7 @@ public class RmmSpark {
    * back into the post allocations calls.
    */
   public static boolean preCpuAlloc(long amount, boolean blocking) {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       return local.preCpuAlloc(amount, blocking);
     } else {
@@ -811,13 +831,7 @@ public class RmmSpark {
    */
   public static void postCpuAllocSuccess(long ptr, long amount, boolean blocking,
                                          boolean wasRecursive) {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       local.postCpuAllocSuccess(ptr, amount, blocking, wasRecursive);
     }
@@ -832,13 +846,7 @@ public class RmmSpark {
    * thinks that a retry would not help.
    */
   public static boolean postCpuAllocFailed(boolean wasOom, boolean blocking, boolean wasRecursive) {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       return local.postCpuAllocFailed(wasOom, blocking, wasRecursive);
     } else {
@@ -852,39 +860,21 @@ public class RmmSpark {
    * @param amount the amount that was made available.
    */
   public static void cpuDeallocate(long ptr, long amount) {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       local.cpuDeallocate(ptr, amount);
     }
   }
 
   public static void spillRangeStart() {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       local.spillRangeStart();
     }
   }
 
   public static void spillRangeDone() {
-    SparkResourceAdaptor local;
-    Rmm.readLock.lock();
-    try {
-      local = sra;
-    } finally {
-      Rmm.readLock.unlock();
-    }
+    SparkResourceAdaptor local = sra;
     if (local != null && local.isOpen()) {
       local.spillRangeDone();
     }
