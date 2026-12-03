@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,7 +40,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 public class RmmSparkTest {
@@ -1327,6 +1329,71 @@ public class RmmSparkTest {
       }
     });
     assertEquals(0, rmmEventHandler.getAllocationCount());
+  }
+
+  @Test
+  public void testCachedThreadIdAndCpuFastPathGate() {
+    long tid1 = RmmSpark.getCurrentThreadId();
+    long tid2 = RmmSpark.getCurrentThreadId();
+    assertEquals(tid1, tid2);
+    assertEquals(SparkResourceAdaptor.getCurrentThreadId(), tid1);
+
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+    RmmSpark.enterCpuSlowPath();
+    try {
+      RmmSpark.cpuReleaseFence();
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+    } finally {
+      RmmSpark.exitCpuSlowPath();
+    }
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+    // Logger enabled disables fast path so transition logs are never omitted.
+    Rmm.initialize(RmmAllocationMode.CUDA_DEFAULT, null, 10 * 1024 * 1024);
+    RmmSpark.setEventHandler(new BaseRmmEventHandler(), "stderr");
+    try {
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+    } finally {
+      RmmSpark.clearEventHandler();
+    }
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+    // Native state tracking: OOM injection, spill range, and CPU alloc/block states.
+    RmmSpark.setEventHandler(new BaseRmmEventHandler());
+    long taskId = getNextTid();
+    try {
+      RmmSpark.startDedicatedTaskThread(tid1, taskId, Thread.currentThread());
+      assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+      // Normal GPU allocation should NOT disable CPU fast path.
+      try (DeviceMemoryBuffer ignored = Rmm.alloc(1024)) {
+        assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+      }
+
+      // Spill range disables CPU fast path and restores when done.
+      RmmSpark.spillRangeStart();
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+      RmmSpark.spillRangeDone();
+      assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+      // OOM injection disables CPU fast path and restores once consumed.
+      RmmSpark.forceRetryOOM(tid1, 1, RmmSpark.OomInjectionType.CPU.ordinal(), 0);
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+      assertThrows(CpuRetryOOM.class, () -> RmmSpark.preCpuAlloc(1024, true));
+      assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+
+      // Active CPU preCpuAlloc disables fast path until postCpuAllocSuccess.
+      boolean recursive = RmmSpark.preCpuAlloc(1024, true);
+      assertFalse(RmmSpark.canSkipCpuRmmFastPath());
+      RmmSpark.postCpuAllocSuccess(0L, 1024, true, recursive);
+      assertTrue(RmmSpark.canSkipCpuRmmFastPath());
+    } finally {
+      RmmSpark.removeDedicatedThreadAssociation(tid1, taskId);
+      RmmSpark.taskDone(taskId);
+      TaskPriority.taskDone(taskId);
+      RmmSpark.clearEventHandler();
+    }
+    assertTrue(RmmSpark.canSkipCpuRmmFastPath());
   }
 
   private static class BaseRmmEventHandler implements RmmEventHandler {
