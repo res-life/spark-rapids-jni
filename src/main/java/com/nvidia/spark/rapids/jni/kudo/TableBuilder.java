@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -57,7 +57,9 @@ class TableBuilder implements SchemaVisitor<ColumnView, ColumnViewInfo, Table>, 
       try (CloseableArray<ColumnVector> arr = CloseableArray.wrap(new ColumnVector[children.size()])) {
         for (int i = 0; i < children.size(); i++) {
           ColumnView colView = children.set(i, null);
-          arr.set(i, ColumnVector.fromViewWithContiguousAllocation(colView.getNativeView(), buffer));
+          arr.set(i, ColumnVector.fromViewWithContiguousAllocation(
+              colView.getNativeView(), buffer,
+              colView.getType(), colView.getRowCount(), colView.getNullCount()));
         }
 
         return new Table(arr.getArray());
