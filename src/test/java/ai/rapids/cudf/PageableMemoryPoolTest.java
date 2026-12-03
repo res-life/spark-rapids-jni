@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,13 @@
  */
 
 package ai.rapids.cudf;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -49,5 +56,37 @@ public class PageableMemoryPoolTest {
   public void rejectsInvalidAllocationSize() {
     assertThrows(IllegalArgumentException.class, () -> PageableMemoryPool.tryAllocate(0));
     assertThrows(IllegalArgumentException.class, () -> PageableMemoryPool.tryAllocate(-1));
+  }
+
+  @Test
+  public void concurrentAllocAndFree() throws Exception {
+    PageableMemoryPool.initialize(16L * 1024 * 1024, 2);
+    int numThreads = 8;
+    int itersPerThread = 200;
+    ExecutorService pool = Executors.newFixedThreadPool(numThreads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int t = 0; t < numThreads; t++) {
+        final int tid = t;
+        futures.add(pool.submit(() -> {
+          start.await();
+          for (int i = 0; i < itersPerThread; i++) {
+            try (HostMemoryBuffer buf = PageableMemoryPool.tryAllocate(4096)) {
+              assertNotNull(buf);
+              buf.setInt(0, tid * 1000 + i);
+              assertEquals(tid * 1000 + i, buf.getInt(0));
+            }
+          }
+          return null;
+        }));
+      }
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 }

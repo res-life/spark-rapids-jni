@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * JNI interface to a rmm::pool_memory_resource backed by a host memory resource that
@@ -28,6 +29,7 @@ public final class PageableMemoryPool implements AutoCloseable {
   // Do NOT use singleton_ directly!  Use the getSingleton accessor instead.
   private static volatile PageableMemoryPool singleton_ = null;
   private static volatile Future<PageableMemoryPool> initFuture = null;
+  private final ReentrantReadWriteLock poolLock = new ReentrantReadWriteLock();
   private long poolHandle;
   private long poolSize;
 
@@ -191,10 +193,15 @@ public final class PageableMemoryPool implements AutoCloseable {
   }
 
   @Override
-  public synchronized void close() {
-    if (this.poolHandle != -1) {
-      releasePageablePoolMemoryResource(this.poolHandle);
-      this.poolHandle = -1;
+  public void close() {
+    poolLock.writeLock().lock();
+    try {
+      if (this.poolHandle != -1) {
+        releasePageablePoolMemoryResource(this.poolHandle);
+        this.poolHandle = -1;
+      }
+    } finally {
+      poolLock.writeLock().unlock();
     }
   }
 
@@ -202,22 +209,38 @@ public final class PageableMemoryPool implements AutoCloseable {
    * Attempts to allocate from the pageable pool. Returns null rather than throwing if
    * the pool is exhausted, so callers can fall back gracefully.
    */
-  private synchronized HostMemoryBuffer tryAllocateInternal(long bytes) {
-    if (this.poolHandle == -1) {
-      throw new IllegalStateException("Pageable memory pool has been closed");
+  private HostMemoryBuffer tryAllocateInternal(long bytes) {
+    final long allocated;
+    poolLock.readLock().lock();
+    try {
+      if (this.poolHandle == -1) {
+        throw new IllegalStateException("Pageable memory pool has been closed");
+      }
+      allocated = allocFromPageablePool(this.poolHandle, bytes);
+    } finally {
+      poolLock.readLock().unlock();
     }
-    long allocated = allocFromPageablePool(this.poolHandle, bytes);
     if (allocated == -1) {
       return null;
     }
-    return new HostMemoryBuffer(allocated, bytes,
-            new PageableHostBufferCleaner(allocated, bytes));
+    try {
+      return new HostMemoryBuffer(allocated, bytes,
+              new PageableHostBufferCleaner(allocated, bytes));
+    } catch (Throwable t) {
+      free(allocated, bytes);
+      throw t;
+    }
   }
 
-  private synchronized void free(long address, long size) {
-    if (this.poolHandle == -1) {
-      throw new IllegalStateException("Pageable memory pool has been closed");
+  private void free(long address, long size) {
+    poolLock.readLock().lock();
+    try {
+      if (this.poolHandle == -1) {
+        throw new IllegalStateException("Pageable memory pool has been closed");
+      }
+      freeFromPageablePool(this.poolHandle, address, size);
+    } finally {
+      poolLock.readLock().unlock();
     }
-    freeFromPageablePool(this.poolHandle, address, size);
   }
 }

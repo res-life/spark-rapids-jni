@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,9 @@ import ai.rapids.cudf.RmmWrappingDeviceMemoryResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
 /**
@@ -56,8 +59,23 @@ public class SparkResourceAdaptor
    */
   private static final long pollingPeriod = Long.getLong(
       "ai.rapids.cudf.spark.rmmWatchdogPollingPeriod", 100);
+  private static final sun.misc.Unsafe UNSAFE = initUnsafe();
 
-  private long handle = 0;
+  private static sun.misc.Unsafe initUnsafe() {
+    try {
+      Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+      field.setAccessible(true);
+      return (sun.misc.Unsafe) field.get(null);
+    } catch (Throwable t) {
+      return null;
+    }
+  }
+
+  private volatile long handle = 0;
+  private final Object closeLock = new Object();
+  // Dedicated cache-line-sized direct buffer holding the native std::atomic<int32_t> slow-path flag.
+  private final ByteBuffer slowPathStateBuffer;
+  private final long slowPathFlagAddr;
 
   /**
    * Create a new tracking resource adaptor.
@@ -65,6 +83,8 @@ public class SparkResourceAdaptor
    */
   public SparkResourceAdaptor(RmmEventHandlerResourceAdaptor<RmmDeviceMemoryResource> wrapped) {
     super(wrapped);
+    slowPathStateBuffer = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
+    slowPathFlagAddr = getDirectBufferAddress(slowPathStateBuffer);
     Thread watchDog = new Thread(() -> {
       try {
         while (isOpen()) {
@@ -76,27 +96,35 @@ public class SparkResourceAdaptor
         Thread.currentThread().interrupt();
       }
     }, "SparkResourceAdaptor WatchDog");
-    handle = createNewAdaptor(wrapped.getHandle());
+    handle = createNewAdaptor(wrapped.getHandle(), slowPathStateBuffer);
     watchDog.setDaemon(true);
     watchDog.start();
   }
 
+  boolean isNativeCpuSlowPathActive() {
+    if (UNSAFE != null && slowPathFlagAddr != 0) {
+      return UNSAFE.getIntVolatile(null, slowPathFlagAddr) != 0;
+    }
+    return true;
+  }
+
   @Override
-  public synchronized long getHandle() {
+  public long getHandle() {
     return handle;
   }
 
   @Override
-  public synchronized void close() {
-    if (handle != 0) {
-      releaseAdaptor(handle);
-      handle = 0;
+  public void close() {
+    synchronized (closeLock) {
+      if (handle != 0) {
+        releaseAdaptor(handle);
+        handle = 0;
+      }
     }
     super.close();
   }
 
-
-  public synchronized boolean isOpen() {
+  public boolean isOpen() {
     return handle != 0;
   }
 
@@ -122,12 +150,15 @@ public class SparkResourceAdaptor
     endRetryBlock(getHandle(), threadId);
   }
 
-  public synchronized void checkAndBreakDeadlocks() {
+  public void checkAndBreakDeadlocks() {
     // This is called from the watchdog thread, which does not have the same
-    // protections that we normally have from RmmSpark. So we synchronize this
-    // method and verify that the handle is still good before we call into native code.
-    if (isOpen()) {
-      checkAndBreakDeadlocks(getHandle(), ThreadStateRegistry.blockedThreadIds());
+    // protections that we normally have from RmmSpark. Synchronize on closeLock
+    // against close() without blocking lock-free getHandle()/isOpen() reads.
+    synchronized (closeLock) {
+      long h = handle;
+      if (h != 0) {
+        checkAndBreakDeadlocks(h, ThreadStateRegistry.blockedThreadIds());
+      }
     }
   }
 
@@ -142,9 +173,11 @@ public class SparkResourceAdaptor
    */
   public void poolThreadWorkingOnTasks(boolean isForShuffle, long threadId, long[] taskIds) {
     if (taskIds.length > 0) {
-      log.debug("poolThreadWorkingOnTasks: threadId: {}, task id: {}",
-          threadId, Arrays.toString(taskIds)
-      );
+      if (log.isDebugEnabled()) {
+        log.debug("poolThreadWorkingOnTasks: threadId: {}, task id: {}",
+            threadId, Arrays.toString(taskIds)
+        );
+      }
       poolThreadWorkingOnTasks(getHandle(), isForShuffle, threadId, taskIds);
     }
   }
@@ -367,7 +400,8 @@ public class SparkResourceAdaptor
    */
   public static native long getCurrentThreadId();
 
-  private native static long createNewAdaptor(long wrappedHandle);
+  private static native long getDirectBufferAddress(ByteBuffer buf);
+  private native static long createNewAdaptor(long wrappedHandle, ByteBuffer slowPathStateBuffer);
   private native static void releaseAdaptor(long handle);
   private static native void startDedicatedTaskThread(long handle, long threadId, long taskId);
   private static native void poolThreadWorkingOnTasks(long handle, boolean isForShuffle, long threadId, long[] taskIds);

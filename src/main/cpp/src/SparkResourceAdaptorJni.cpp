@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,7 @@
 #include <task_priority.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -38,6 +39,7 @@
 #include <format>
 #include <iostream>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -45,6 +47,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -656,10 +659,37 @@ class full_thread_state {
  */
 class spark_resource_adaptor_impl {
  public:
-  spark_resource_adaptor_impl(JNIEnv* env, cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+  spark_resource_adaptor_impl(JNIEnv* env,
+                              cuda::mr::any_resource<cuda::mr::device_accessible> mr,
+                              jobject slow_path_buf = nullptr)
     : resource{std::move(mr)}
   {
+    static_assert(std::atomic<int32_t>::is_always_lock_free,
+                  "std::atomic<int32_t> must be lock-free for Java volatile reads");
     if (env->GetJavaVM(&jvm) < 0) { throw std::runtime_error("GetJavaVM failed"); }
+    if (slow_path_buf != nullptr) {
+      void* addr = env->GetDirectBufferAddress(slow_path_buf);
+      if (addr != nullptr &&
+          env->GetDirectBufferCapacity(slow_path_buf) >= static_cast<jlong>(sizeof(int32_t))) {
+        slow_path_buf_ref = env->NewGlobalRef(slow_path_buf);
+        if (slow_path_buf_ref != nullptr) {
+          native_slow_path_flag = new (addr) std::atomic<int32_t>(0);
+        }
+      }
+    }
+  }
+
+  ~spark_resource_adaptor_impl()
+  {
+    if (slow_path_buf_ref != nullptr && jvm != nullptr) {
+      JNIEnv* env = nullptr;
+      if (jvm->GetEnv(std::bit_cast<void**>(&env), cudf::jni::MINIMUM_JNI_VERSION) == JNI_OK &&
+          env != nullptr) {
+        env->DeleteGlobalRef(slow_path_buf_ref);
+      }
+      slow_path_buf_ref     = nullptr;
+      native_slow_path_flag = nullptr;
+    }
   }
 
   /**
@@ -727,7 +757,8 @@ class spark_resource_adaptor_impl {
     } catch (std::exception const&) {
       if (was_threads_inserted.second == true) {
         // roll back the thread insertion
-        threads.erase(thread_id);
+        auto const rollback_it = threads.find(thread_id);
+        if (rollback_it != threads.end()) { erase_thread(rollback_it); }
       }
       throw;
     }
@@ -962,7 +993,9 @@ class spark_resource_adaptor_impl {
     std::unique_lock<std::mutex> lock(state_mutex);
     auto const threads_at = threads.find(thread_id);
     if (threads_at != threads.end()) {
+      bool const had_inj = has_active_injection(threads_at->second);
       threads_at->second.retry_oom.init(num_ooms, skip_count, oom_filter);
+      update_injection_count(had_inj, threads_at->second);
     } else {
       throw std::invalid_argument("the thread is not associated with any task/shuffle");
     }
@@ -980,7 +1013,9 @@ class spark_resource_adaptor_impl {
     std::unique_lock<std::mutex> lock(state_mutex);
     auto const threads_at = threads.find(thread_id);
     if (threads_at != threads.end()) {
+      bool const had_inj = has_active_injection(threads_at->second);
       threads_at->second.split_and_retry_oom.init(num_ooms, skip_count, oom_filter);
+      update_injection_count(had_inj, threads_at->second);
     } else {
       throw std::invalid_argument("the thread is not associated with any task/shuffle");
     }
@@ -995,7 +1030,9 @@ class spark_resource_adaptor_impl {
     std::unique_lock<std::mutex> lock(state_mutex);
     auto const threads_at = threads.find(thread_id);
     if (threads_at != threads.end()) {
+      bool const had_inj                         = has_active_injection(threads_at->second);
       threads_at->second.cudf_exception_injected = num_times;
+      update_injection_count(had_inj, threads_at->second);
     } else {
       throw std::invalid_argument("the thread is not associated with any task/shuffle");
     }
@@ -1163,7 +1200,11 @@ class spark_resource_adaptor_impl {
     std::unique_lock<std::mutex> lock(state_mutex);
     auto const tid    = static_cast<long>(pthread_self());
     auto const thread = threads.find(tid);
-    if (thread != threads.end()) { thread->second.is_in_spilling = true; }
+    if (thread != threads.end() && !thread->second.is_in_spilling) {
+      thread->second.is_in_spilling = true;
+      spilling_thread_count++;
+      update_native_slow_path_flag();
+    }
   }
 
   void spill_range_done()
@@ -1171,7 +1212,11 @@ class spark_resource_adaptor_impl {
     std::unique_lock<std::mutex> lock(state_mutex);
     auto const tid    = static_cast<long>(pthread_self());
     auto const thread = threads.find(tid);
-    if (thread != threads.end()) { thread->second.is_in_spilling = false; }
+    if (thread != threads.end() && thread->second.is_in_spilling) {
+      thread->second.is_in_spilling = false;
+      spilling_thread_count--;
+      update_native_slow_path_flag();
+    }
   }
 
   /**
@@ -1223,6 +1268,79 @@ class spark_resource_adaptor_impl {
   std::map<long, task_metrics> task_to_metrics;
   bool shutting_down = false;
   JavaVM* jvm;
+  // State-indexed sets to avoid O(T) scans in wake_next_highest_priority_blocked and dealloc_core.
+  std::unordered_set<long> cpu_blocked_threads;
+  std::unordered_set<long> gpu_blocked_threads;
+  std::unordered_set<long> cpu_allocating_threads;
+  std::unordered_set<long> gpu_allocating_threads;
+  // Slow-path tracking for lock-free Java HostAlloc CPU fast-path gate (protected by state_mutex).
+  jobject slow_path_buf_ref                   = nullptr;
+  std::atomic<int32_t>* native_slow_path_flag = nullptr;
+  int32_t abnormal_state_count                = 0;
+  int32_t retry_before_bufn_count             = 0;
+  int32_t spilling_thread_count               = 0;
+  int32_t injected_thread_count               = 0;
+
+  static bool is_abnormal_for_cpu_fast_path(thread_state state, bool is_cpu_alloc) noexcept
+  {
+    if (state == thread_state::THREAD_RUNNING) { return false; }
+    if (state == thread_state::THREAD_ALLOC && !is_cpu_alloc) { return false; }
+    return true;
+  }
+
+  static bool has_active_injection(full_thread_state const& s) noexcept
+  {
+    return s.retry_oom.hit_count > 0 || s.split_and_retry_oom.hit_count > 0 ||
+           s.cudf_exception_injected > 0;
+  }
+
+  void update_native_slow_path_flag() noexcept
+  {
+    if (native_slow_path_flag != nullptr) {
+      int32_t const active = (abnormal_state_count > 0 || retry_before_bufn_count > 0 ||
+                              spilling_thread_count > 0 || injected_thread_count > 0)
+                               ? 1
+                               : 0;
+      if (native_slow_path_flag->load(std::memory_order_relaxed) != active) {
+        native_slow_path_flag->store(active, std::memory_order_seq_cst);
+      }
+    }
+  }
+
+  void set_retry_alloc_before_bufn(full_thread_state& s, bool value) noexcept
+  {
+    if (s.is_retry_alloc_before_bufn != value) {
+      s.is_retry_alloc_before_bufn = value;
+      retry_before_bufn_count += value ? 1 : -1;
+      update_native_slow_path_flag();
+    }
+  }
+
+  void update_injection_count(bool had_injection, full_thread_state const& s) noexcept
+  {
+    bool const has_inj = has_active_injection(s);
+    if (had_injection != has_inj) {
+      injected_thread_count += has_inj ? 1 : -1;
+      update_native_slow_path_flag();
+    }
+  }
+
+  void erase_thread(std::map<long, full_thread_state>::iterator it)
+  {
+    full_thread_state const& s = it->second;
+    long const tid             = s.thread_id;
+    if (s.state == thread_state::THREAD_BLOCKED) {
+      (s.is_cpu_alloc ? cpu_blocked_threads : gpu_blocked_threads).erase(tid);
+    } else if (s.state == thread_state::THREAD_ALLOC) {
+      (s.is_cpu_alloc ? cpu_allocating_threads : gpu_allocating_threads).erase(tid);
+    }
+    if (is_abnormal_for_cpu_fast_path(s.state, s.is_cpu_alloc)) { abnormal_state_count--; }
+    if (s.is_retry_alloc_before_bufn) { retry_before_bufn_count--; }
+    if (s.is_in_spilling) { spilling_thread_count--; }
+    if (has_active_injection(s)) { injected_thread_count--; }
+    threads.erase(it);
+    update_native_slow_path_flag();
+  }
 
   /**
    * Transition to a new state. Ideally this is what is called when doing a state transition instead
@@ -1231,8 +1349,25 @@ class spark_resource_adaptor_impl {
    */
   void transition(full_thread_state& state, thread_state const new_state)
   {
-    thread_state original = state.state;
+    thread_state const original = state.state;
+    bool const was_abnormal     = is_abnormal_for_cpu_fast_path(original, state.is_cpu_alloc);
+    if (original == thread_state::THREAD_BLOCKED) {
+      (state.is_cpu_alloc ? cpu_blocked_threads : gpu_blocked_threads).erase(state.thread_id);
+    } else if (original == thread_state::THREAD_ALLOC) {
+      (state.is_cpu_alloc ? cpu_allocating_threads : gpu_allocating_threads).erase(state.thread_id);
+    }
     state.transition_to(new_state);
+    if (new_state == thread_state::THREAD_BLOCKED) {
+      (state.is_cpu_alloc ? cpu_blocked_threads : gpu_blocked_threads).insert(state.thread_id);
+    } else if (new_state == thread_state::THREAD_ALLOC) {
+      (state.is_cpu_alloc ? cpu_allocating_threads : gpu_allocating_threads)
+        .insert(state.thread_id);
+    }
+    bool const now_abnormal = is_abnormal_for_cpu_fast_path(new_state, state.is_cpu_alloc);
+    if (was_abnormal != now_abnormal) {
+      abnormal_state_count += now_abnormal ? 1 : -1;
+      update_native_slow_path_flag();
+    }
     LOG_TRANSITION(state.thread_id, state.task_id, original, new_state);
   }
 
@@ -1395,7 +1530,7 @@ class spark_resource_adaptor_impl {
             LOG_TRANSITION(
               thread_id, thread->second.task_id, thread->second.state, thread_state::UNKNOWN);
             // don't need to record failed time metric the thread is already gone...
-            threads.erase(thread);
+            erase_thread(thread);
             task_has_woken_condition.notify_all();
             throw std::runtime_error("thread removed while blocked");
           default:
@@ -1505,7 +1640,7 @@ class spark_resource_adaptor_impl {
                            threads_at->second.task_id,
                            threads_at->second.state,
                            thread_state::UNKNOWN);
-            threads.erase(threads_at);
+            erase_thread(threads_at);
         }
       }
     }
@@ -1570,7 +1705,9 @@ class spark_resource_adaptor_impl {
         if (thread->second.retry_oom.skip_count > 0) {
           thread->second.retry_oom.skip_count--;
         } else if (thread->second.retry_oom.hit_count > 0) {
+          bool const had_inj = has_active_injection(thread->second);
           thread->second.retry_oom.hit_count--;
+          update_injection_count(had_inj, thread->second);
           thread->second.metrics.num_times_retry_throw++;
           std::string const op_prefix = "INJECTED_RETRY_OOM_";
           std::string const op        = op_prefix + (is_for_cpu ? "CPU" : "GPU");
@@ -1582,7 +1719,9 @@ class spark_resource_adaptor_impl {
       }
 
       if (thread->second.cudf_exception_injected > 0) {
+        bool const had_inj = has_active_injection(thread->second);
         thread->second.cudf_exception_injected--;
+        update_injection_count(had_inj, thread->second);
         LOG_STATUS(
           "INJECTED_CUDF_EXCEPTION", thread_id, thread->second.task_id, thread->second.state);
         thread->second.record_failed_retry_time();
@@ -1593,7 +1732,9 @@ class spark_resource_adaptor_impl {
         if (thread->second.split_and_retry_oom.skip_count > 0) {
           thread->second.split_and_retry_oom.skip_count--;
         } else if (thread->second.split_and_retry_oom.hit_count > 0) {
+          bool const had_inj = has_active_injection(thread->second);
           thread->second.split_and_retry_oom.hit_count--;
+          update_injection_count(had_inj, thread->second);
           thread->second.metrics.num_times_split_retry_throw++;
           std::string const op_prefix = "INJECTED_SPLIT_AND_RETRY_OOM_";
           std::string const op        = op_prefix + (is_for_cpu ? "CPU" : "GPU");
@@ -1611,8 +1752,8 @@ class spark_resource_adaptor_impl {
 
       switch (thread->second.state) {
         case thread_state::THREAD_RUNNING:
-          transition(thread->second, thread_state::THREAD_ALLOC);
           thread->second.is_cpu_alloc = is_for_cpu;
+          transition(thread->second, thread_state::THREAD_ALLOC);
           break;
         default: {
           std::stringstream ss;
@@ -1656,7 +1797,7 @@ class spark_resource_adaptor_impl {
     if (!was_recursive && thread != threads.end()) {
       // The allocation succeeded so we are no longer doing a retry
       if (thread->second.is_retry_alloc_before_bufn) {
-        thread->second.is_retry_alloc_before_bufn = false;
+        set_retry_alloc_before_bufn(thread->second, false);
         LOG_STATUS(
           "DETAIL",
           thread_id,
@@ -1708,15 +1849,17 @@ class spark_resource_adaptor_impl {
                                           bool const is_for_cpu)
   {
     // 1. Find the highest priority blocked thread, for the alloc that matches
+    auto const& blocked = is_for_cpu ? cpu_blocked_threads : gpu_blocked_threads;
+    if (blocked.empty()) { return; }
     thread_priority to_wake(-1, -1);
     full_thread_state* thread_to_wake = nullptr;
-    for (auto& [thread_d, t_state] : threads) {
-      thread_state const& state = t_state.state;
-      if (state == thread_state::THREAD_BLOCKED && is_for_cpu == t_state.is_cpu_alloc) {
-        thread_priority current = t_state.priority();
+    for (long const blocked_tid : blocked) {
+      auto const it = threads.find(blocked_tid);
+      if (it != threads.end()) {
+        thread_priority current = it->second.priority();
         if (thread_to_wake == nullptr || to_wake < current) {
           to_wake        = current;
-          thread_to_wake = &t_state;
+          thread_to_wake = &it->second;
         }
       }
     }
@@ -1970,7 +2113,7 @@ class spark_resource_adaptor_impl {
             // But we are not tracking when data is made spillable
             // so if data was made spillable we will retry the
             // allocation, instead of going to BUFN.
-            thread->second.is_retry_alloc_before_bufn = true;
+            set_retry_alloc_before_bufn(thread->second, true);
             LOG_STATUS("DETAIL",
                        thread_id_to_bufn,
                        thread->second.task_id,
@@ -2072,7 +2215,7 @@ class spark_resource_adaptor_impl {
         break;
       case thread_state::THREAD_ALLOC:
         if (is_oom && thread->second.is_retry_alloc_before_bufn) {
-          thread->second.is_retry_alloc_before_bufn = false;
+          set_retry_alloc_before_bufn(thread->second, false);
           LOG_STATUS(
             "DETAIL",
             thread_id,
@@ -2084,7 +2227,7 @@ class spark_resource_adaptor_impl {
           thread->second.wake_condition->notify_all();
         } else if (is_oom && blocking) {
           if (thread->second.is_retry_alloc_before_bufn) {
-            thread->second.is_retry_alloc_before_bufn = false;
+            set_retry_alloc_before_bufn(thread->second, false);
             LOG_STATUS(
               "DETAIL",
               thread_id,
@@ -2165,7 +2308,8 @@ class spark_resource_adaptor_impl {
       LOG_STATUS("DEALLOC", tid, -2, thread_state::UNKNOWN, "is_for_cpu: {}", is_for_cpu);
     }
 
-    for (auto& [thread_id, t_state] : threads) {
+    auto const& allocating = is_for_cpu ? cpu_allocating_threads : gpu_allocating_threads;
+    if (!allocating.empty()) {
       // Only update state for _other_ threads. We update only other threads, for the case
       // where we are handling a free from the recursive case: when an allocation/free
       // happened while handling an allocation failure in onAllocFailed.
@@ -2177,14 +2321,16 @@ class spark_resource_adaptor_impl {
       // By not changing our thread's state to THREAD_ALLOC_FREE, we keep the state
       // the same, but we still let other threads know that there was a free and they should
       // handle accordingly.
-      if (t_state.thread_id != tid) {
-        switch (t_state.state) {
-          case thread_state::THREAD_ALLOC:
-            if (is_for_cpu == t_state.is_cpu_alloc) {
-              transition(t_state, thread_state::THREAD_ALLOC_FREE);
-            }
-            break;
-          default: break;
+      std::vector<long> to_mark;
+      to_mark.reserve(allocating.size());
+      for (long const alloc_tid : allocating) {
+        if (alloc_tid != tid) { to_mark.push_back(alloc_tid); }
+      }
+      for (long const alloc_tid : to_mark) {
+        auto const it = threads.find(alloc_tid);
+        if (it != threads.end() && it->second.state == thread_state::THREAD_ALLOC &&
+            it->second.is_cpu_alloc == is_for_cpu) {
+          transition(it->second, thread_state::THREAD_ALLOC_FREE);
         }
       }
     }
@@ -2380,14 +2526,26 @@ Java_com_nvidia_spark_rapids_jni_SparkResourceAdaptor_getCurrentThreadId(JNIEnv*
   JNI_CATCH(env, 0);
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_nvidia_spark_rapids_jni_SparkResourceAdaptor_getDirectBufferAddress(JNIEnv* env,
+                                                                             jclass,
+                                                                             jobject buf)
+{
+  JNI_TRY
+  {
+    return reinterpret_cast<jlong>(buf != nullptr ? env->GetDirectBufferAddress(buf) : nullptr);
+  }
+  JNI_CATCH(env, 0);
+}
+
 JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_SparkResourceAdaptor_createNewAdaptor(
-  JNIEnv* env, jclass, jlong child)
+  JNIEnv* env, jclass, jlong child, jobject slow_path_buf)
 {
   JNI_NULL_CHECK(env, child, "child is null", 0);
   JNI_TRY
   {
     auto adaptor = cuda::mr::make_shared_resource<spark_resource_adaptor_impl>(
-      env, cudf::jni::get_resource(child));
+      env, cudf::jni::get_resource(child), slow_path_buf);
     auto handle = cudf::jni::make_jni_resource(adaptor);
     try {
       std::lock_guard<std::mutex> lock(spark_adaptor_map_mutex);
