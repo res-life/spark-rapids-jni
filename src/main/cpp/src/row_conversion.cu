@@ -2242,14 +2242,8 @@ std::vector<std::unique_ptr<column>> convert_to_rows_fixed_width_optimized(
   auto dev_input_data = make_device_uvector_async(input_data, stream, mr);
   auto dev_input_nm   = make_device_uvector_async(input_nm, stream, mr);
 
-  using ScalarType = scalar_type_t<size_type>;
-  auto zero        = make_numeric_scalar(data_type(type_id::INT32), stream.get());
-  zero->set_valid_async(true, stream);
-  static_cast<ScalarType*>(zero.get())->set_value(0, stream);
-
-  auto step = make_numeric_scalar(data_type(type_id::INT32), stream.get());
-  step->set_valid_async(true, stream);
-  static_cast<ScalarType*>(step.get())->set_value(static_cast<size_type>(size_per_row), stream);
+  numeric_scalar<size_type> zero(0, true, stream);
+  numeric_scalar<size_type> step(static_cast<size_type>(size_per_row), true, stream);
 
   std::vector<std::unique_ptr<column>> ret;
   for (size_type row_start = 0; row_start < num_rows; row_start += max_rows_per_batch) {
@@ -2263,8 +2257,8 @@ std::vector<std::unique_ptr<column>> convert_to_rows_fixed_width_optimized(
                                                          dev_column_size,
                                                          dev_input_data,
                                                          dev_input_nm,
-                                                         *zero,
-                                                         *step,
+                                                         zero,
+                                                         step,
                                                          stream,
                                                          mr));
   }
