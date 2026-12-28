@@ -72,6 +72,11 @@ public class Arithmetic {
    */
   public static ColumnVector multiply(ColumnVector left, Scalar right, boolean isAnsiMode,
       boolean isTryMode) {
+    if (right.isHostBackedOpen()) {
+      return new ColumnVector(multiplyVSHost(
+          left.getNativeView(), right.getType().getTypeId().getNativeId(),
+          right.getHostValid(), right.getHostPrimitiveBits(), isAnsiMode, isTryMode));
+    }
     return new ColumnVector(multiply(
         left.getNativeView(), true, right.getScalarHandle(), false, isAnsiMode,
         isTryMode));
@@ -100,6 +105,11 @@ public class Arithmetic {
    */
   public static ColumnVector multiply(Scalar left, ColumnVector right, boolean isAnsiMode,
       boolean isTryMode) {
+    if (left.isHostBackedOpen()) {
+      return new ColumnVector(multiplySVHost(
+          left.getType().getTypeId().getNativeId(), left.getHostValid(),
+          left.getHostPrimitiveBits(), right.getNativeView(), isAnsiMode, isTryMode));
+    }
     return new ColumnVector(multiply(
         left.getScalarHandle(), false, right.getNativeView(), true, isAnsiMode,
         isTryMode));
@@ -188,6 +198,12 @@ public class Arithmetic {
 
   private static native long multiply(long leftHandle, boolean isLeftCv, long rightHandle,
       boolean isRightCv, boolean isAnsiMode, boolean isTryMode);
+
+  private static native long multiplyVSHost(long leftViewHandle, int rightTypeId,
+      boolean rightValid, long rightBits, boolean isAnsiMode, boolean isTryMode);
+
+  private static native long multiplySVHost(int leftTypeId, boolean leftValid,
+      long leftBits, long rightViewHandle, boolean isAnsiMode, boolean isTryMode);
 
   private static native long round(long nativeHandle, int decimalPlaces, int roundingMethod,
       boolean isAnsiMode);
